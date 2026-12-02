@@ -1,4 +1,4 @@
-# Requires PowerShell 7, Rust, a C11 compiler (clang), and the .NET 8 SDK or newer.
+# Requires PowerShell 7, Rust, a C11 compiler (clang), and the .NET 10 runtime, and an SDK that can target net10.0.
 $ErrorActionPreference = 'Stop'
 $PSNativeCommandUseErrorActionPreference = $true
 Push-Location (Split-Path $PSScriptRoot)
@@ -35,10 +35,15 @@ try {
     cargo run --locked -p rh-cordis --example minimal
     cargo run --locked -p rh-cordis-native --example run -- $old
     dotnet build bindings/dotnet/ExamplePlugin -c Release
-    $managed = (Resolve-Path bindings/dotnet/ExamplePlugin/bin/Release/net8.0/ExamplePlugin.dll).Path
+    $managed = (Resolve-Path bindings/dotnet/ExamplePlugin/bin/Release/net10.0/ExamplePlugin.dll).Path
     dotnet run --project bindings/dotnet/Smoke -c Release -- $old $managed
     dotnet pack bindings/dotnet/Rh.Cordis -c Release --no-build --output $run
-    if (-not (Test-Path (Join-Path $run 'Rh.Cordis.0.1.1.nupkg'))) { throw 'Missing Rh.Cordis 0.1.1 SDK package' }
+    $sdkPackage = [IO.Compression.ZipFile]::OpenRead((Join-Path $run 'Rh.Cordis.0.1.2.nupkg'))
+    try {
+        if (-not $sdkPackage.GetEntry('lib/net10.0/Rh.Cordis.dll')) {
+            throw 'Rh.Cordis 0.1.2 SDK package is missing the .NET 10 assembly'
+        }
+    } finally { $sdkPackage.Dispose() }
     $secret = Join-Path $run 'test-only.key'
     $public = Join-Path $run 'test-only.pub'
     $release = Join-Path $run 'echo-v2-release'

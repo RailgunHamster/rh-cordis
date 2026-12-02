@@ -6,7 +6,7 @@
 | --- | --- |
 | [core](core) | 版本化服务、依赖解析、按次调用、状态交接、资源清理与诊断 |
 | [abi](abi/README.md) 与 [native](native) | C99 头文件、Rust 对应布局、可信动态库加载 |
-| [bridge](bridge) 与 [bindings/dotnet](bindings/dotnet) | C 可调用的宿主 API、.NET 8 适配器与可卸载的托管插件 |
+| [bridge](bridge) 与 [bindings/dotnet](bindings/dotnet) | C 可调用的宿主 API、.NET 10 适配器与可卸载的托管插件 |
 | [hot](hot) | 宿主选择立即切换、等待安全点或下次启动 |
 | [packages](packages) | 按插件和平台独立出包、Ed25519 签名、基于内容哈希选择差分或全量 |
 | [验证脚本](scripts/verify.ps1) | Rust 契约测试、真实 C 动态库、C# 并发替换和签名差分热换 |
@@ -17,7 +17,7 @@
 
 ```toml
 [dependencies]
-rh-cordis = { git = "https://github.com/RailgunHamster/rh-cordis.git", tag = "v0.1.1" }
+rh-cordis = { git = "https://github.com/RailgunHamster/rh-cordis.git", tag = "v0.1.2" }
 ```
 
 ```sh
@@ -45,7 +45,7 @@ let binding = runtime.client().bind("echo", VersionReq::STAR);
 let reply = binding.with::<BytesService, _>(|echo| echo.call(b"hello"))?;
 ```
 
-同一插件升级调用 `Runtime::replace`。需要改选另一个插件时，宿主向 `Runtime::switch_provider` 提供当前插件 ID、候选插件与等待时限。切换期间，受影响服务的新调用收到可重试的错误；已受理的调用结束后，运行时交接私有状态并一次发布新的服务集合。准备或交接失败时原提供者恢复接单。插件可以在激活时通过 `Context::on_handover` 登记交接方法；自行维护的后台写入也需要在导出时暂停。详见[服务换代协议与 v0.1.1 升级说明](docs/service-handover.md)。
+同一插件升级调用 `Runtime::replace`。需要改选另一个插件时，宿主向 `Runtime::switch_provider` 提供当前插件 ID、候选插件与等待时限。切换期间，受影响服务的新调用收到可重试的错误；已受理的调用结束后，运行时交接私有状态并一次发布新的服务集合。准备或交接失败时原提供者恢复接单。插件可以在激活时通过 `Context::on_handover` 登记交接方法；自行维护的后台写入也需要在导出时暂停。详见[服务换代协议与托管 SDK 升级说明](docs/service-handover.md)。
 
 ## 可选 C# 插件
 
@@ -80,4 +80,4 @@ cargo test --workspace --all-features --locked
 pwsh -File scripts/verify.ps1
 ```
 
-完整验证使用 Rust、clang、PowerShell 7 和 .NET 8 或更高版本。脚本生成临时测试密钥，构建 C 插件，从签名差分包还原并切换，再用相同绑定验证更新后的服务。托管验收覆盖并发调用、跨语言切换、失败回退和资源释放。
+完整验证使用 Rust、clang、PowerShell 7、.NET 10 SDK 和 .NET 10 运行时。脚本生成临时测试密钥，构建 C 插件，从签名差分包还原并切换，再用相同绑定验证更新后的服务。托管验收覆盖并发调用、跨语言切换、失败回退和资源释放。

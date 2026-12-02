@@ -1,6 +1,6 @@
 # Cordis C ABI 2
 
-Cordis 0.1.1 的 C 插件导出 `cordis_plugin_v2`。宿主 SDK 可用 `cordis_host_abi_version()` 核对桥接库。插件、宿主与 .NET SDK 一起升级、重新构建。布局以目标架构的 `size_t` 和 cdecl 为准，Rust 声明与头文件一致。[插件头文件](include/cordis.h) · [宿主头文件](../bridge/include/cordis_host.h)
+自 Cordis 0.1.1 起，C ABI 2 插件导出 `cordis_plugin_v2`。宿主 SDK 可用 `cordis_host_abi_version()` 核对桥接库。插件、宿主与 .NET SDK 一起升级、重新构建。布局以目标架构的 `size_t` 和 cdecl 为准，Rust 声明与头文件一致。[插件头文件](include/cordis.h) · [宿主头文件](../bridge/include/cordis_host.h)
 
 ## 实例与调用
 
