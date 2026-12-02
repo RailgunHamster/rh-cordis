@@ -3,7 +3,41 @@ on: [push, pull_request]
 permissions:
   contents: read
 jobs:
+  verified-commit:
+    if: github.event_name == 'push' && github.ref_type == 'tag'
+    runs-on: ubuntu-latest
+    permissions:
+      actions: read
+    outputs:
+      run_url: ${{ steps.lookup.outputs.run_url }}
+    steps:
+      - name: Find the completed three-platform run for this commit
+        id: lookup
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $headers = @{ Authorization = "Bearer $env:GH_TOKEN" }
+          $api = "$env:GITHUB_API_URL/repos/$env:GITHUB_REPOSITORY/actions"
+          $query = "event=push&branch=main&head_sha=$env:GITHUB_SHA&status=success&per_page=1"
+          try {
+            $runs = Invoke-RestMethod -Uri "$api/workflows/verify.yml/runs?$query" -Headers $headers
+            foreach ($run in $runs.workflow_runs) {
+              $jobs = Invoke-RestMethod -Uri "$api/runs/$($run.id)/jobs?filter=latest" -Headers $headers
+              $passed = @($jobs.jobs | Where-Object conclusion -eq success | ForEach-Object name)
+              $required = 'integration (windows-latest)', 'integration (ubuntu-latest)', 'integration (macos-latest)'
+              if (@($required | Where-Object { $_ -notin $passed }).Count -eq 0) {
+                "run_url=$($run.html_url)" >> $env:GITHUB_OUTPUT
+                "Verified on Windows, Linux and macOS in [the main run]($($run.html_url))." >> $env:GITHUB_STEP_SUMMARY
+              }
+            }
+          } catch {
+            Write-Warning 'Previous verification could not be confirmed. Running the complete matrix.'
+          }
+
   integration:
+    needs: verified-commit
+    if: ${{ !cancelled() && needs.verified-commit.outputs.run_url == '' }}
     strategy:
       fail-fast: false
       matrix:
