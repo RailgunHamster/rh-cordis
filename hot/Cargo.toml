@@ -1,0 +1,19 @@
+[package]
+name = "rh-cordis-hot"
+version.workspace = true
+edition.workspace = true
+
+[features]
+packages = ["dep:rh-cordis-packages", "dep:rh-cordis-native"]
+
+[dependencies]
+rh-cordis.workspace = true
+rh-cordis-packages = { path = "../packages", optional = true }
+rh-cordis-native = { workspace = true, optional = true }
+
+[dev-dependencies]
+ed25519-dalek = "2.2"
+
+[[example]]
+name = "signed_swap"
+required-features = ["packages"]

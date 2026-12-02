@@ -1,0 +1,9 @@
+[package]
+name = "rh-cordis"
+version.workspace = true
+edition.workspace = true
+description = "In-process plugin lifecycle, versioned services and generation leases"
+
+[dependencies]
+serde.workspace = true
+semver.workspace = true

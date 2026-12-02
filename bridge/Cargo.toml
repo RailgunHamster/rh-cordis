@@ -1,0 +1,12 @@
+[package]
+name = "rh-cordis-bridge"
+version.workspace = true
+edition.workspace = true
+[lib]
+name = "cordis_bridge"
+crate-type = ["cdylib","rlib"]
+[dependencies]
+rh-cordis.workspace = true
+rh-cordis-abi.workspace = true
+rh-cordis-native.workspace = true
+serde_json.workspace = true

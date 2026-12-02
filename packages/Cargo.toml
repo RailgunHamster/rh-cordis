@@ -1,0 +1,19 @@
+[package]
+name = "rh-cordis-packages"
+version.workspace = true
+edition.workspace = true
+
+[features]
+http = ["dep:ureq"]
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+semver.workspace = true
+sha2 = "0.10"
+hex = "0.4"
+zstd = "0.13"
+ed25519-dalek = { version = "2.2", features = ["rand_core"] }
+rand_core = { version = "0.6", features = ["getrandom"] }
+tempfile = "3"
+ureq = { version = "3", optional = true }
