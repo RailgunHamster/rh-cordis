@@ -20,10 +20,10 @@ fn main() -> Result<()> {
     runtime.mount(Arc::new(Greeting(manifest)))?;
     println!(
         "{}",
-        *runtime
+        runtime
             .client()
             .bind("greeting", VersionReq::STAR)
-            .get::<String>()?
+            .with::<String, _>(|s| Ok(s.clone()))?
     );
     Ok(())
 }

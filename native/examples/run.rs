@@ -11,8 +11,7 @@ fn main() -> Result<(), String> {
     let reply = rt
         .client()
         .bind("echo", VersionReq::STAR)
-        .get::<BytesService>()?
-        .call(b"hello from Rust")?;
+        .with::<BytesService, _>(|service| service.call(b"hello from Rust"))?;
     assert_eq!(reply, b"hello from Rust");
     println!("{}", String::from_utf8_lossy(&reply));
     Ok(())

@@ -11,8 +11,12 @@ public interface IManagedPlugin
 public sealed unsafe partial class Runtime
 {
     /// Load from an immutable path. Each generation owns a collectible context and retires it
-    /// after its final service lease. Plugin code must release external callbacks and threads.
+    /// after its final call and teardown. Plugin code must release external callbacks and threads.
     public PluginState LoadManaged(string path, string typeName, bool replace = false)
+        => LoadManaged(path, typeName, replace, null, 0);
+    public PluginState SwitchProvider(string oldId, string managedPath, string typeName, TimeSpan timeout)
+        => LoadManaged(managedPath, typeName, false, RequiredId(oldId), Milliseconds(timeout));
+    private PluginState LoadManaged(string path, string typeName, bool replace, string? oldId, uint timeoutMs)
     {
         var file = Path.GetFullPath(path);
         var context = new PluginContext(file);
@@ -27,7 +31,7 @@ public sealed unsafe partial class Runtime
             factory = new Factory(plugin.Start, context.Unload);
         }
         catch { context.Unload(); throw; }
-        return RegisterFactory(manifest, factory, replace);
+        return RegisterFactory(manifest, factory, replace, oldId, timeoutMs);
     }
 
     private sealed class PluginContext(string entry) : AssemblyLoadContext(isCollectible: true)

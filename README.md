@@ -4,7 +4,7 @@
 
 | 组件 | 用途 |
 | --- | --- |
-| [core](core) | 版本化服务、依赖解析、资源清理、代际引用、诊断 |
+| [core](core) | 版本化服务、依赖解析、按次调用、状态交接、资源清理与诊断 |
 | [abi](abi/README.md) 与 [native](native) | C99 头文件、Rust 对应布局、可信动态库加载 |
 | [bridge](bridge) 与 [bindings/dotnet](bindings/dotnet) | C 可调用的宿主 API、.NET 8 适配器与可卸载的托管插件 |
 | [hot](hot) | 宿主选择立即切换、等待安全点或下次启动 |
@@ -17,7 +17,7 @@
 
 ```toml
 [dependencies]
-rh-cordis = { git = "https://github.com/RailgunHamster/rh-cordis.git", tag = "v0.1.0" }
+rh-cordis = { git = "https://github.com/RailgunHamster/rh-cordis.git", tag = "v0.1.1" }
 ```
 
 ```sh
@@ -38,7 +38,14 @@ cargo run -p rh-cordis --example minimal
 
 `Runtime::mount` 返回 Active、Waiting、Unsupported 或 Failed。后挂载的提供者可以唤醒消费者；卸载必需依赖会让其消费者回到等待。可选依赖允许缺席。相同服务 ID 默认只接收一个提供者，所有提供者都声明 `multi: true` 时允许并存。版本匹配使用 SemVer。宿主通过 `diagnostics()` 获取清单、状态和最近一次替换错误，按清单可追溯依赖关系。
 
-`Binding` 在调用前解析当前的版本化实现，`Lease<T>` 持有一次已解析的实现。连续处理帧或数据批次时可重复使用同一租约。准备替换时，候选插件先完成激活和类型检查；提交成功后新调用才会取得新版。已经取得租约的调用继续使用旧版。最后一个租约释放后，资源清理按登记的逆序执行。部分初始化失败同样执行清理。插件须主动登记外部资源的清理动作。
+调用方缓存 `Binding`。每次 `with` 都解析当前兼容的服务，`with_all` 可按提供者顺序调用多提供者服务。返回值由调用方持有。服务 API 应将对插件私有状态的读写限制在该次调用内。
+
+```rust
+let binding = runtime.client().bind("echo", VersionReq::STAR);
+let reply = binding.with::<BytesService, _>(|echo| echo.call(b"hello"))?;
+```
+
+同一插件升级调用 `Runtime::replace`。需要改选另一个插件时，宿主向 `Runtime::switch_provider` 提供当前插件 ID、候选插件与等待时限。切换期间，受影响服务的新调用收到可重试的错误；已受理的调用结束后，运行时交接私有状态并一次发布新的服务集合。准备或交接失败时原提供者恢复接单。插件可以在激活时通过 `Context::on_handover` 登记交接方法；自行维护的后台写入也需要在导出时暂停。详见[服务换代协议与 v0.1.1 升级说明](docs/service-handover.md)。
 
 ## 可选 C# 插件
 
@@ -64,7 +71,7 @@ cordis-pack prepare demo.echo win-x64 releases/echo/2.0.0 store trusted.pub echo
 
 将生成的 `cordis-pack` 加到 PATH 或使用 `target/debug/cordis-pack`。密钥由发布者保管，宿主从自己的信任配置获得公钥。每个发布目录有一份签名清单、一份完整文件，以及按基础文件 SHA-256 命名的直达差分。命令行按传入的基线生成差分，默认只保留小于全量 80% 的差分；库调用可设置阈值。客户端先验签并检查目标插件和平台，匹配已装内容的哈希后只取一个差分。基线缺失或差分损坏则取全量。还原后再次校验大小和目标哈希，再原子写入不可变缓存。命中已校验的缓存时只需请求清单和签名。启用 `rh-cordis-packages/http` 后，prepare 也接受 HTTP(S) 发布目录。宿主可自行实现 `Source` 以接入鉴权或其他传输方式。
 
-`rh-cordis-hot/packages` 将已经验证的单插件原生产物接入热更。Live 立即尝试替换；SafePoint 由宿主确认资源已适合切换；NextStart 只在新运行时激活。延期队列保存在内存中；启动时的选择、持久化已知良好版本、允许降级的规则和业务数据迁移交由宿主管理。多个插件组成的发布组需要由宿主协调。
+`rh-cordis-hot/packages` 将已经验证的单插件原生产物接入热更。宿主向 `stage` 或 `stage_package` 指定要被替换的当前插件 ID。`Live` 立即尝试切换，`SafePoint` 等宿主确认设备资源适合切换，`NextStart` 在新运行时激活候选。延期队列保存在内存中。启动选择、已知良好版本的持久化、降级规则和多插件发布组由宿主协调。
 
 ## 验证
 
@@ -73,4 +80,4 @@ cargo test --workspace --all-features --locked
 pwsh -File scripts/verify.ps1
 ```
 
-完整验证使用 Rust、clang、PowerShell 7 和 .NET 8 或更高版本。脚本生成临时测试密钥，构建两版 C 插件，从签名差分包还原并切换到新版，同时验证旧租约。另一项测试用 C# 替换 C 实现，并在请求执行期间再次替换，检查失败回退和释放顺序。
+完整验证使用 Rust、clang、PowerShell 7 和 .NET 8 或更高版本。脚本生成临时测试密钥，构建 C 插件，从签名差分包还原并切换，再用相同绑定验证更新后的服务。托管验收覆盖并发调用、跨语言切换、失败回退和资源释放。

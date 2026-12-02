@@ -1,7 +1,9 @@
-//! Adapter for trusted in-process C ABI plugins. Each service lease keeps its library and instance alive.
+//! Adapter for trusted in-process C ABI plugins. Calls and handover callbacks keep their instance alive.
 use libloading::Library;
-use rh_cordis::{Binding, BytesService, Context, Manifest, Plugin, Result};
-use rh_cordis_abi::{Entry, HostV1, PluginV1, Slice, Write, ABI_V1, ENTRY};
+use rh_cordis::{
+    Binding, BytesService, Context, Handover, Manifest, Plugin, Result, PROVIDER_SWITCHING,
+};
+use rh_cordis_abi::{Entry, HandoverV2, HostV2, PluginV2, Slice, Write, ABI_V2, ENTRY};
 use std::{collections::BTreeMap, ffi::c_void, mem::size_of, path::Path, ptr, sync::Arc};
 
 const MAX_OUTPUT: usize = 256 * 1024 * 1024;
@@ -47,20 +49,19 @@ unsafe extern "C" fn invoke(
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| -> Result<i32> {
         let deps = unsafe { &*user.cast::<Dependencies>() };
         let id = std::str::from_utf8(unsafe { bytes(id) }?).map_err(|e| e.to_string())?;
-        let service = deps
-            .0
-            .get(id)
-            .ok_or("undeclared dependency")?
-            .get::<BytesService>()?;
-        let result = service.call(unsafe { bytes(input) }?)?;
+        let binding = deps.0.get(id).ok_or("undeclared dependency")?;
+        let data = unsafe { bytes(input) }?;
+        let result = binding.with::<BytesService, _>(|service| service.call(data))?;
         Ok(unsafe { write(out, Slice::new(&result)) })
     }))
-    .ok()
-    .and_then(|x| x.ok())
-    .unwrap_or(-1)
+    .map_or(-1, |result| match result {
+        Ok(code) => code,
+        Err(e) if e == PROVIDER_SWITCHING => rh_cordis_abi::RETRY_SWITCHING,
+        Err(_) => -1,
+    })
 }
 struct Module {
-    api: PluginV1,
+    api: PluginV2,
     _library: Option<Library>,
 }
 // ABI contract: callbacks (including instance teardown) and userdata support concurrent host threads.
@@ -84,7 +85,9 @@ impl NativePlugin {
         let path = std::fs::canonicalize(path).map_err(|e| e.to_string())?;
         let lib = unsafe { Library::new(path) }.map_err(|e| e.to_string())?;
         let api = {
-            let entry = unsafe { lib.get::<Entry>(ENTRY) }.map_err(|e| e.to_string())?;
+            let entry = unsafe { lib.get::<Entry>(ENTRY) }.map_err(|e|
+                format!("missing cordis_plugin_v2 entry point; rebuild the plugin for Cordis ABI v2: {e}")
+            )?;
             unsafe { entry() }
         };
         unsafe { Self::adopt(api, Some(lib)) }
@@ -92,16 +95,16 @@ impl NativePlugin {
     /// # Safety
     /// The table and callbacks must obey cordis.h. On success the host owns one release(user).
     /// For externally registered callbacks their code must stay resident until release returns.
-    pub unsafe fn from_table(api: *const PluginV1) -> Result<Self> {
+    pub unsafe fn from_table(api: *const PluginV2) -> Result<Self> {
         unsafe { Self::adopt(api, None) }
     }
-    unsafe fn adopt(p: *const PluginV1, lib: Option<Library>) -> Result<Self> {
+    unsafe fn adopt(p: *const PluginV2, lib: Option<Library>) -> Result<Self> {
         if p.is_null() {
             return Err("null ABI table".into());
         }
         let header = p.cast::<u32>();
-        if unsafe { header.read() } != ABI_V1
-            || (unsafe { header.add(1).read() } as usize) < size_of::<PluginV1>()
+        if unsafe { header.read() } != ABI_V2
+            || (unsafe { header.add(1).read() } as usize) < size_of::<PluginV2>()
         {
             return Err("unsupported ABI version or table size".into());
         }
@@ -124,7 +127,7 @@ impl NativePlugin {
 struct Instance {
     module: Arc<Module>,
     state: *mut c_void,
-    _host: Box<HostV1>,
+    _host: Box<HostV2>,
     _deps: Box<Dependencies>,
 }
 unsafe impl Send for Instance {}
@@ -149,10 +152,57 @@ impl Instance {
                 (&mut out as *mut Output).cast(),
             )
         };
+        if code == rh_cordis_abi::RETRY_SWITCHING && !out.error {
+            return Err(PROVIDER_SWITCHING.into());
+        }
         if code != 0 || out.error {
             return Err(format!("{id} returned {code}, output error={}", out.error));
         }
         Ok(out.data)
+    }
+}
+struct ForeignHandover {
+    instance: Arc<Instance>,
+    table: HandoverV2,
+}
+impl Handover for ForeignHandover {
+    fn export(&self) -> Result<Vec<u8>> {
+        let mut out = Output {
+            data: vec![],
+            error: false,
+        };
+        let code = unsafe {
+            (self.table.export_state.unwrap())(
+                self.instance.state,
+                collect,
+                (&mut out as *mut Output).cast(),
+            )
+        };
+        if code != 0 || out.error {
+            return Err(format!(
+                "state export returned {code}, output error={}",
+                out.error
+            ));
+        }
+        Ok(out.data)
+    }
+    fn import(&self, state: &[u8]) -> Result<()> {
+        if state.len() > MAX_OUTPUT {
+            return Err("state exceeds the 256 MiB ABI limit".into());
+        }
+        let code =
+            unsafe { (self.table.import_state.unwrap())(self.instance.state, Slice::new(state)) };
+        if code != 0 {
+            return Err(format!("state import returned {code}"));
+        }
+        Ok(())
+    }
+    fn resume(&self) -> Result<()> {
+        let code = unsafe { (self.table.resume.unwrap())(self.instance.state) };
+        if code != 0 {
+            return Err(format!("state resume returned {code}"));
+        }
+        Ok(())
     }
 }
 impl Plugin for NativePlugin {
@@ -164,15 +214,16 @@ impl Plugin for NativePlugin {
         for n in &self.manifest.requires {
             deps.0.insert(n.id.clone(), ctx.dependency(&n.id)?);
         }
-        let host = Box::new(HostV1 {
-            abi_version: ABI_V1,
-            struct_size: size_of::<HostV1>() as u32,
+        let host = Box::new(HostV2 {
+            abi_version: ABI_V2,
+            struct_size: size_of::<HostV2>() as u32,
             context: (&mut *deps as *mut Dependencies).cast(),
             invoke,
         });
         let api = &self.module.api;
         let mut state = ptr::null_mut();
-        let code = unsafe { (api.start.unwrap())(api.user, &*host, &mut state) };
+        let mut handover = HandoverV2::default();
+        let code = unsafe { (api.start.unwrap())(api.user, &*host, &mut state, &mut handover) };
         if code != 0 {
             if !state.is_null() {
                 unsafe { (api.stop.unwrap())(state) }
@@ -185,13 +236,22 @@ impl Plugin for NativePlugin {
             _host: host,
             _deps: deps,
         });
+        match (
+            handover.export_state,
+            handover.import_state,
+            handover.resume,
+        ) {
+            (Some(_), Some(_), Some(_)) => ctx.on_handover(Arc::new(ForeignHandover {
+                instance: instance.clone(),
+                table: handover,
+            }))?,
+            (None, None, None) => (),
+            _ => return Err("incomplete ABI handover callbacks".into()),
+        }
         for offer in &self.manifest.provides {
             let i = instance.clone();
             let id = offer.id.clone();
-            ctx.provide(
-                &offer.id,
-                BytesService(Arc::new(move |data| i.call(&id, data))),
-            )?;
+            ctx.provide(&offer.id, BytesService::new(move |data| i.call(&id, data)))?;
         }
         ctx.on_dispose(move || drop(instance));
         Ok(())

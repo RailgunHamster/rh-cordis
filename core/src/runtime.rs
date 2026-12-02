@@ -1,19 +1,54 @@
 use crate::{
+    calls::{Budget, Gate, Permit},
     model::{Effects, Value},
-    Context, Manifest, Need, Plugin, Result, VersionReq,
+    Context, Handover, Manifest, Need, Plugin, Result, VersionReq,
 };
 use std::{
     collections::{BTreeMap, BTreeSet},
-    ops::Deref,
     panic::{catch_unwind, AssertUnwindSafe},
     sync::{Arc, RwLock, Weak},
+    time::Duration,
 };
+
+pub const DEFAULT_SWITCH_TIMEOUT: Duration = Duration::from_secs(5);
 
 struct Generation {
     manifest: Manifest,
     services: BTreeMap<String, Value>,
+    gate: Arc<Gate>,
+    handover: Option<Arc<dyn Handover>>,
     _effects: Effects,
     _plugin: Arc<dyn Plugin>,
+}
+impl Generation {
+    fn resume(&self) -> Result<()> {
+        if let Some(hook) = &self.handover {
+            catch_unwind(AssertUnwindSafe(|| hook.resume()))
+                .map_err(|_| "panic resuming provider")??;
+        }
+        Ok(())
+    }
+}
+
+/// Private to the synchronous binding call. Keeps the module loaded until return.
+struct Call {
+    generation: Arc<Generation>,
+    // Release the reference to the module before announcing that the call has drained.
+    _permit: Permit,
+}
+impl Call {
+    fn enter<T: Send + Sync + 'static>(g: &Arc<Generation>, id: &str) -> Result<Self> {
+        if !g.services[id].is::<T>() {
+            return Err(format!("incorrect service type: {id}"));
+        }
+        Ok(Self {
+            generation: g.clone(),
+            _permit: g.gate.enter()?,
+        })
+    }
+    fn value<T: Send + Sync + 'static>(&self, id: &str) -> &T {
+        self.generation.services[id].downcast_ref::<T>().unwrap()
+    }
 }
 type Registry = BTreeMap<String, Arc<Generation>>;
 #[derive(Default)]
@@ -22,6 +57,13 @@ struct Published {
     slots: BTreeMap<String, Vec<(crate::Version, Arc<Generation>)>>,
 }
 impl Published {
+    fn from_graph(graph: Registry) -> Self {
+        let mut published = Self::default();
+        for generation in graph.into_values() {
+            published.insert(generation);
+        }
+        published
+    }
     fn insert(&mut self, g: Arc<Generation>) {
         for offer in &g.manifest.provides {
             let providers = self.slots.entry(offer.id.clone()).or_default();
@@ -39,17 +81,6 @@ pub struct Binding {
     id: String,
     version: VersionReq,
 }
-/// Retains service, registered cleanup and native module for the entire call or session.
-pub struct Lease<T> {
-    value: Arc<T>,
-    _generation: Arc<Generation>,
-}
-impl<T> Deref for Lease<T> {
-    type Target = T;
-    fn deref(&self) -> &T {
-        &self.value
-    }
-}
 impl Client {
     pub fn bind(&self, id: &str, version: VersionReq) -> Binding {
         Binding {
@@ -60,50 +91,50 @@ impl Client {
     }
 }
 impl Binding {
-    pub fn all<T: Send + Sync + 'static>(&self) -> Vec<Lease<T>> {
-        let Some(client) = self.client.upgrade() else {
-            return vec![];
-        };
-        let guard = client.read().unwrap();
-        guard
-            .slots
-            .get(&self.id)
-            .into_iter()
-            .flatten()
-            .filter_map(|(v, g)| {
-                if !self.version.matches(v) {
-                    return None;
-                }
-                Some(Lease {
-                    value: g.services.get(&self.id)?.clone().downcast().ok()?,
-                    _generation: g.clone(),
-                })
-            })
-            .collect()
-    }
-    pub fn get<T: Send + Sync + 'static>(&self) -> Result<Lease<T>> {
+    /// Resolve the current generation for this invocation. Return caller-owned
+    /// results; service types must not expose a callable handle to their instance.
+    pub fn with<T: Send + Sync + 'static, R>(&self, f: impl FnOnce(&T) -> Result<R>) -> Result<R> {
         let client = self.client.upgrade().ok_or("runtime closed")?;
-        let guard = client.read().unwrap();
-        let mut providers = guard
+        let call = {
+            let guard = client.read().unwrap();
+            let mut providers = self.providers(&guard);
+            let g = providers
+                .next()
+                .ok_or_else(|| format!("no compatible provider: {}", self.id))?;
+            if providers.next().is_some() {
+                return Err(format!("ambiguous service: {} (use with_all)", self.id));
+            }
+            Call::enter::<T>(g, &self.id)?
+        };
+        f(call.value(&self.id))
+    }
+
+    /// Acquire all matching providers from one registry snapshot before invoking any of them.
+    pub fn with_all<T: Send + Sync + 'static, R>(
+        &self,
+        mut f: impl FnMut(&T) -> Result<R>,
+    ) -> Result<Vec<R>> {
+        let client = self.client.upgrade().ok_or("runtime closed")?;
+        let calls = {
+            let guard = client.read().unwrap();
+            self.providers(&guard)
+                .map(|g| Call::enter::<T>(g, &self.id))
+                .collect::<Result<Vec<_>>>()?
+        };
+        calls.iter().map(|call| f(call.value(&self.id))).collect()
+    }
+
+    fn providers<'a>(
+        &'a self,
+        published: &'a Published,
+    ) -> impl Iterator<Item = &'a Arc<Generation>> {
+        published
             .slots
             .get(&self.id)
             .into_iter()
             .flatten()
-            .filter(|(v, _)| self.version.matches(v));
-        let (_, g) = providers
-            .next()
-            .ok_or_else(|| format!("no compatible provider: {}", self.id))?;
-        if providers.next().is_some() {
-            return Err(format!("ambiguous service: {} (use all)", self.id));
-        }
-        let value = g.services[&self.id]
-            .clone()
-            .downcast()
-            .map_err(|_| format!("incorrect service type: {}", self.id))?;
-        Ok(Lease {
-            value,
-            _generation: g.clone(),
-        })
+            .filter(|(version, _)| self.version.matches(version))
+            .map(|(_, generation)| generation)
     }
 }
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
@@ -178,29 +209,68 @@ impl Runtime {
             .get_mut(id)
             .ok_or_else(|| format!("unknown plugin: {id}"))?;
         if matches!(e.state, State::Failed(_)) {
+            // A failed rollback keeps the original generation and its state selected,
+            // but closed to calls. Explicit retry resumes that very generation.
+            let retained = self.client.0.read().unwrap().graph.get(id).cloned();
+            if let Some(generation) = retained {
+                generation.resume()?;
+                generation.gate.recover();
+                e.state = State::Active;
+                e.last_error = None;
+                return Ok(State::Active);
+            }
             e.state = State::Waiting(String::new())
         }
         self.reconcile();
         Ok(self.entries[id].state.clone())
     }
-    /// Replaces an active generation only after validating and starting its candidate.
-    /// Plugins stage side effects in Context, and hosts defer exclusive resources to a safe point.
+    /// Replace a generation with a candidate of the same ID.
     pub fn replace(&mut self, plugin: Arc<dyn Plugin>) -> Result<()> {
         let id = plugin.manifest().id.clone();
-        if !matches!(self.state(&id), Some(State::Active)) {
-            return Err(format!("no active plugin: {id}"));
+        self.switch_provider(&id, plugin, DEFAULT_SWITCH_TIMEOUT)
+    }
+
+    /// Switch all the old provider's slots in one publication. A waiting candidate ID
+    /// may take over. After a cross-ID switch the old ID is no longer installed.
+    ///
+    /// The deadline includes preparation, draining and state transfer. Plugin hooks
+    /// are synchronous and must return promptly: a hook cannot be forcibly cancelled.
+    /// The deadline is checked again before publication.
+    /// On browser Wasm without a host clock or a blocking wait, an outstanding call
+    /// returns a retryable error immediately. Synchronous hooks have no wall-clock
+    /// deadline there. A zero timeout rejects a switch on every target.
+    pub fn switch_provider(
+        &mut self,
+        old_id: &str,
+        plugin: Arc<dyn Plugin>,
+        timeout: Duration,
+    ) -> Result<()> {
+        if !matches!(self.state(old_id), Some(State::Active)) {
+            return Err(format!("no active plugin: {old_id}"));
         }
-        let result = self.replace_inner(&id, plugin);
+        let result = self.switch_inner(old_id, plugin, Budget::new(timeout));
         if let Err(e) = &result {
-            self.entries.get_mut(&id).unwrap().last_error = Some(e.clone());
+            self.entries.get_mut(old_id).unwrap().last_error = Some(e.clone());
         }
         result
     }
-    fn replace_inner(&mut self, id: &str, plugin: Arc<dyn Plugin>) -> Result<()> {
+    fn switch_inner(
+        &mut self,
+        old_id: &str,
+        plugin: Arc<dyn Plugin>,
+        budget: Budget,
+    ) -> Result<()> {
         let m = plugin.manifest();
         m.validate()?;
         let mut view = self.client.0.read().unwrap().graph.clone();
-        view.remove(id);
+        let previous = view.remove(old_id).expect("active provider");
+        if previous.gate.held_here() {
+            return Err("cannot switch a provider from inside its own admitted call".into());
+        }
+        if view.contains_key(&m.id) {
+            return Err(format!("candidate ID already active: {}", m.id));
+        }
+        budget.remaining()?;
         if let Some(reason) = blocker(m, &view, &self.capabilities) {
             return Err(format!("{reason:?}"));
         }
@@ -217,38 +287,91 @@ impl Runtime {
             );
         }
         let generation = self.start(plugin.clone())?;
-        let previous = self.client.0.read().unwrap().graph[id].clone();
+        let mut shares_service = false;
         for offer in &m.provides {
-            if previous
-                .manifest
-                .provides
-                .iter()
-                .any(|p| p.id == offer.id && p.version.major == offer.version.major)
-                && previous.services[&offer.id].as_ref().type_id()
-                    != generation.services[&offer.id].as_ref().type_id()
-            {
-                return Err(format!("incompatible Rust service type: {}", offer.id));
+            if let Some(old) = previous.manifest.provides.iter().find(|p| p.id == offer.id) {
+                let a = &old.version;
+                let b = &offer.version;
+                if a.major == b.major {
+                    if previous.services[&offer.id].as_ref().type_id()
+                        != generation.services[&offer.id].as_ref().type_id()
+                    {
+                        return Err(format!("incompatible Rust service type: {}", offer.id));
+                    }
+                    shares_service |= old.multi == offer.multi
+                        && (a.major > 0
+                            || (a.minor == b.minor && (a.minor > 0 || a.patch == b.patch)));
+                }
             }
         }
-        view.insert(id.into(), generation);
-        self.publish(view);
+        if old_id != m.id && !shares_service {
+            return Err("providers have no compatible service in common".into());
+        }
+        if previous.handover.is_some() != generation.handover.is_some() {
+            return Err("both providers must register handover to transfer state".into());
+        }
+
+        let id = m.id.clone();
+        view.insert(id.clone(), generation.clone());
+        let next = Published::from_graph(view);
+        let pause = previous.gate.pause();
+        let mut exported = false;
+        let transfer = (|| {
+            pause.drain(&budget)?;
+            if let (Some(source), Some(target)) = (&previous.handover, &generation.handover) {
+                // Even a failed export can have stopped background writers.
+                exported = true;
+                let state = catch_unwind(AssertUnwindSafe(|| source.export()))
+                    .map_err(|_| "panic during state export")??;
+                budget.remaining()?;
+                catch_unwind(AssertUnwindSafe(|| target.import(&state)))
+                    .map_err(|_| "panic during state import")??;
+                budget.remaining()?;
+                generation.resume()?;
+            }
+            self.publish_before(next, &budget)
+        })();
+        if let Err(error) = transfer {
+            // Release private resources before the source reclaims exclusive resources.
+            drop(generation);
+            if exported {
+                if let Err(resume) = previous.resume() {
+                    let reason = format!("{error}; source failed to resume: {resume}");
+                    pause.fail(reason.clone());
+                    self.entries.get_mut(old_id).unwrap().state = State::Failed(reason.clone());
+                    return Err(reason);
+                }
+            }
+            return Err(error);
+        }
+        pause.commit();
+        self.entries.remove(old_id);
         self.entries.insert(
-            id.into(),
+            id,
             Entry {
                 plugin,
                 state: State::Active,
                 last_error: None,
             },
         );
+        drop(previous);
         self.reconcile();
         Ok(())
     }
     pub fn unmount(&mut self, id: &str) -> Result<()> {
-        if self.entries.remove(id).is_none() {
+        self.unmount_with_timeout(id, DEFAULT_SWITCH_TIMEOUT)
+    }
+
+    /// Drain the provider and every consumer that would become unavailable before
+    /// publishing their removal. Unmount destroys state; use switch_provider to migrate it.
+    pub fn unmount_with_timeout(&mut self, id: &str, timeout: Duration) -> Result<()> {
+        if !self.entries.contains_key(id) {
             return Err(format!("unknown plugin: {id}"));
         }
+        let budget = Budget::new(timeout);
         let mut view = self.client.0.read().unwrap().graph.clone();
-        view.remove(id);
+        let mut removed: Vec<_> = view.remove(id).into_iter().collect();
+        let mut waiting = Vec::new();
         loop {
             let blocked: Vec<_> = view
                 .iter()
@@ -261,19 +384,52 @@ impl Runtime {
                 break;
             }
             for (id, reason) in blocked {
-                view.remove(&id);
-                self.entries.get_mut(&id).unwrap().state = reason;
+                removed.push(view.remove(&id).unwrap());
+                waiting.push((id, reason));
             }
         }
-        self.publish(view);
+        if removed.iter().any(|g| g.gate.held_here()) {
+            return Err("cannot unmount a provider from an affected admitted call".into());
+        }
+        let next = Published::from_graph(view);
+        let pauses: Vec<_> = {
+            let _registry = self.client.0.write().unwrap();
+            removed.iter().map(|g| g.gate.pause()).collect()
+        };
+        let result = pauses
+            .iter()
+            .try_for_each(|p| p.drain(&budget))
+            .and_then(|()| self.publish_before(next, &budget));
+        if let Err(error) = result {
+            let _registry = self.client.0.write().unwrap();
+            drop(pauses); // Reopen the entire original set before admitting another call.
+            return Err(error);
+        }
+        for pause in pauses {
+            pause.commit();
+        }
+        self.entries.remove(id);
+        for (consumer, reason) in waiting {
+            self.entries.get_mut(&consumer).unwrap().state = reason;
+        }
+        // Retire consumers before providers, before starting a waiting fallback.
+        for generation in removed.into_iter().rev() {
+            drop(generation);
+        }
         self.reconcile();
         Ok(())
     }
+    fn publish_before(&self, next: Published, budget: &Budget) -> Result<()> {
+        let retired = {
+            let mut guard = self.client.0.write().unwrap();
+            budget.remaining()?;
+            std::mem::replace(&mut *guard, next)
+        };
+        drop(retired);
+        Ok(())
+    }
     fn publish(&self, next: Registry) {
-        let mut published = Published::default();
-        for (_, g) in next {
-            published.insert(g)
-        }
+        let published = Published::from_graph(next);
         let retired = {
             let mut guard = self.client.0.write().unwrap();
             std::mem::replace(&mut *guard, published)
@@ -286,6 +442,7 @@ impl Runtime {
             manifest: &m,
             client: self.client.clone(),
             services: BTreeMap::new(),
+            handover: None,
             effects: Effects::default(),
         };
         catch_unwind(AssertUnwindSafe(|| p.activate(&mut ctx)))
@@ -300,6 +457,8 @@ impl Runtime {
         Ok(Arc::new(Generation {
             manifest: m.clone(),
             services: ctx.services,
+            gate: Arc::default(),
+            handover: ctx.handover,
             _effects: ctx.effects,
             _plugin: p,
         }))
@@ -319,7 +478,10 @@ impl Runtime {
                 let state = if let Some(reason) = blocked {
                     reason
                 } else {
-                    match self.start(p) {
+                    match self.start(p).and_then(|g| {
+                        g.resume()?;
+                        Ok(g)
+                    }) {
                         Ok(g) => {
                             self.client.0.write().unwrap().insert(g);
                             changed = true;

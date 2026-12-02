@@ -381,7 +381,7 @@ dependencies = [
 
 [[package]]
 name = "rh-cordis"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "semver",
  "serde",
@@ -389,11 +389,11 @@ dependencies = [
 
 [[package]]
 name = "rh-cordis-abi"
-version = "0.1.0"
+version = "0.1.1"
 
 [[package]]
 name = "rh-cordis-bridge"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "rh-cordis",
  "rh-cordis-abi",
@@ -403,7 +403,7 @@ dependencies = [
 
 [[package]]
 name = "rh-cordis-hot"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "ed25519-dalek",
  "rh-cordis",
@@ -413,7 +413,7 @@ dependencies = [
 
 [[package]]
 name = "rh-cordis-native"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "libloading",
  "rh-cordis",
@@ -423,7 +423,7 @@ dependencies = [
 
 [[package]]
 name = "rh-cordis-packages"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "ed25519-dalek",
  "hex",

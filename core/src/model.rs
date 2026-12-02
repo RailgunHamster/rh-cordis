@@ -77,6 +77,18 @@ pub trait Plugin: Send + Sync + 'static {
     fn manifest(&self) -> &Manifest;
     fn activate(&self, ctx: &mut Context<'_>) -> Result<()>;
 }
+
+/// A generation's state protocol. Export pauses background writers and snapshots
+/// the state after admitted service calls have drained. A new generation starts
+/// with writers paused. Resume starts them before first publication, or restores
+/// the source after a failed handover (including a failed export).
+/// Each activation owns private state and must register cleanup that stops its
+/// workers and releases exclusive resources, including after a partial resume.
+pub trait Handover: Send + Sync {
+    fn export(&self) -> Result<Vec<u8>>;
+    fn import(&self, state: &[u8]) -> Result<()>;
+    fn resume(&self) -> Result<()>;
+}
 #[derive(Default)]
 pub(crate) struct Effects(Vec<Box<dyn FnOnce() + Send + Sync>>);
 impl Drop for Effects {
@@ -92,6 +104,7 @@ pub struct Context<'a> {
     pub(crate) manifest: &'a Manifest,
     pub(crate) client: Client,
     pub(crate) services: BTreeMap<String, Value>,
+    pub(crate) handover: Option<Arc<dyn Handover>>,
     pub(crate) effects: Effects,
 }
 impl Context<'_> {
@@ -117,12 +130,21 @@ impl Context<'_> {
     pub fn on_dispose(&mut self, f: impl FnOnce() + Send + Sync + 'static) {
         self.effects.0.push(Box::new(f));
     }
+    pub fn on_handover(&mut self, handover: Arc<dyn Handover>) -> Result<()> {
+        if self.handover.is_some() {
+            return Err("handover already registered for this activation".into());
+        }
+        self.handover = Some(handover);
+        Ok(())
+    }
 }
-pub type ByteCallback = dyn Fn(&[u8]) -> Result<Vec<u8>> + Send + Sync;
+type ByteCallback = dyn Fn(&[u8]) -> Result<Vec<u8>> + Send + Sync;
 /// Portable service type for hosts using the C ABI. Pure Rust services may expose any Send + Sync type.
-#[derive(Clone)]
-pub struct BytesService(pub Arc<ByteCallback>);
+pub struct BytesService(Box<ByteCallback>);
 impl BytesService {
+    pub fn new(call: impl Fn(&[u8]) -> Result<Vec<u8>> + Send + Sync + 'static) -> Self {
+        Self(Box::new(call))
+    }
     pub fn call(&self, data: &[u8]) -> Result<Vec<u8>> {
         (self.0)(data)
     }

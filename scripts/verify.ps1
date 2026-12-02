@@ -1,4 +1,4 @@
-# Requires PowerShell 7, Rust, a C99 compiler (clang), and the .NET 8 SDK or newer.
+# Requires PowerShell 7, Rust, a C11 compiler (clang), and the .NET 8 SDK or newer.
 $ErrorActionPreference = 'Stop'
 $PSNativeCommandUseErrorActionPreference = $true
 Push-Location (Split-Path $PSScriptRoot)
@@ -21,15 +21,24 @@ try {
     }
     $old = Join-Path $run ("echo-v1" + $ext)
     $new = Join-Path $run ("echo-v2" + $ext)
-    $ccArgs = @('-std=c99','-Wall','-Wextra','-Werror','-shared')
+    $ccArgs = @('-std=c11','-Wall','-Wextra','-Werror','-shared')
     if (-not $IsWindows) { $ccArgs += '-fPIC' }
     clang @ccArgs examples/echo.c -o $old
     clang @ccArgs -DCORDIS_SAMPLE_V2 examples/echo.c -o $new
+    $cHost = Join-Path $run 'cordis-host-smoke'
+    if ($IsWindows) {
+        $cHost += '.exe'
+        $bridge = Join-Path $debug 'cordis_bridge.dll.lib'
+    } else { $bridge = Join-Path $debug ("libcordis_bridge" + $ext) }
+    clang -std=c11 -Wall -Wextra -Werror -Iabi/include -Ibridge/include bridge/tests/host.c $bridge -o $cHost
+    & $cHost $old $new
     cargo run --locked -p rh-cordis --example minimal
     cargo run --locked -p rh-cordis-native --example run -- $old
     dotnet build bindings/dotnet/ExamplePlugin -c Release
     $managed = (Resolve-Path bindings/dotnet/ExamplePlugin/bin/Release/net8.0/ExamplePlugin.dll).Path
     dotnet run --project bindings/dotnet/Smoke -c Release -- $old $managed
+    dotnet pack bindings/dotnet/Rh.Cordis -c Release --no-build --output $run
+    if (-not (Test-Path (Join-Path $run 'Rh.Cordis.0.1.1.nupkg'))) { throw 'Missing Rh.Cordis 0.1.1 SDK package' }
     $secret = Join-Path $run 'test-only.key'
     $public = Join-Path $run 'test-only.pub'
     $release = Join-Path $run 'echo-v2-release'

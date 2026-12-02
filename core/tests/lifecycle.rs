@@ -50,17 +50,20 @@ fn late_provider_unmount_remount_and_shutdown() {
     assert!(matches!(r.mount(consumer).unwrap(), State::Waiting(_)));
     r.mount(provider(1)).unwrap();
     let binding = client.bind("read", VersionReq::STAR);
-    let reader = binding.get::<Binding>().unwrap();
-    assert_eq!(*reader.get::<i32>().unwrap(), 1);
+    let read = || binding.with::<Binding, _>(|b| b.with::<i32, _>(|n| Ok(*n)));
+    assert_eq!(read().unwrap(), 1);
     r.replace(provider(2)).unwrap();
-    assert_eq!(*reader.get::<i32>().unwrap(), 2);
+    assert_eq!(read().unwrap(), 2);
     r.unmount("p").unwrap();
-    assert!(binding.get::<Binding>().is_err());
+    assert!(read().is_err());
     assert!(matches!(r.state("consumer"), Some(State::Waiting(_))));
     r.mount(provider(3)).unwrap();
-    assert_eq!(*binding.get::<Binding>().unwrap().get::<i32>().unwrap(), 3);
+    assert_eq!(read().unwrap(), 3);
     drop(r);
-    assert!(client.bind("n", VersionReq::STAR).get::<i32>().is_err());
+    assert!(client
+        .bind("n", VersionReq::STAR)
+        .with::<i32, _>(|n| Ok(*n))
+        .is_err());
 }
 #[test]
 fn failed_start_rolls_back_services_and_cleanups_lifo_even_after_cleanup_panics() {
@@ -82,7 +85,11 @@ fn failed_start_rolls_back_services_and_cleanups_lifo_even_after_cleanup_panics(
     });
     assert!(matches!(r.mount(plug).unwrap(), State::Failed(_)));
     assert_eq!(*log.lock().unwrap(), [3, 2, 1]);
-    assert!(r.client().bind("x", VersionReq::STAR).get::<i32>().is_err());
+    assert!(r
+        .client()
+        .bind("x", VersionReq::STAR)
+        .with::<i32, _>(|n| Ok(*n))
+        .is_err());
 }
 #[test]
 fn candidate_failure_preserves_old_generation_and_diagnostic() {
@@ -95,7 +102,10 @@ fn candidate_failure_preserves_old_generation_and_diagnostic() {
         assert!(r.replace(candidate).is_err());
         assert_eq!(r.state("p"), Some(&State::Active));
         assert_eq!(
-            *r.client().bind("n", VersionReq::STAR).get::<i32>().unwrap(),
+            r.client()
+                .bind("n", VersionReq::STAR)
+                .with::<i32, _>(|n| Ok(*n))
+                .unwrap(),
             7
         );
         assert!(r.diagnostics()[0].last_replacement_error.is_some());
@@ -112,17 +122,29 @@ fn running_request_releases_old_generation_only_when_finished() {
     }))
     .unwrap();
     let b = r.client().bind("n", VersionReq::STAR);
-    let old = b.get::<i32>().unwrap();
+    let worker = b.clone();
+    let (entered, started) = mpsc::channel();
     let (go, wait) = mpsc::channel();
     let task = std::thread::spawn(move || {
-        wait.recv().unwrap();
-        assert_eq!(*old, 10)
+        worker
+            .with::<i32, _>(|old| {
+                entered.send(()).unwrap();
+                wait.recv().unwrap();
+                assert_eq!(*old, 10);
+                Ok(())
+            })
+            .unwrap();
     });
-    r.replace(provider(11)).unwrap();
-    assert_eq!(*b.get::<i32>().unwrap(), 11);
+    started.recv().unwrap();
+    assert!(r
+        .unmount_with_timeout("p", std::time::Duration::from_millis(20))
+        .is_err());
+    assert_eq!(b.with::<i32, _>(|n| Ok(*n)).unwrap(), 10);
     assert!(events.try_recv().is_err());
     go.send(()).unwrap();
     task.join().unwrap();
+    r.unmount("p").unwrap();
+    assert!(b.with::<i32, _>(|n| Ok(*n)).is_err());
     events.try_recv().unwrap();
 }
 #[test]
@@ -161,11 +183,8 @@ fn multi_providers_and_replacement_that_would_break_dependents() {
         r.mount(p(m, move |c| c.provide("many", value))).unwrap();
     }
     let b = r.client().bind("many", VersionReq::STAR);
-    assert!(b.get::<i32>().is_err());
-    assert_eq!(
-        b.all::<i32>().iter().map(|x| **x).collect::<Vec<_>>(),
-        [1, 2]
-    );
+    assert!(b.with::<i32, _>(|n| Ok(*n)).is_err());
+    assert_eq!(b.with_all::<i32, _>(|n| Ok(*n)).unwrap(), [1, 2]);
     r.mount(provider(1)).unwrap();
     r.mount(p(manifest("user", &[], &["n"]), |_| Ok(())))
         .unwrap();

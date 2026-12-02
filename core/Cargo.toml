@@ -2,7 +2,7 @@
 name = "rh-cordis"
 version.workspace = true
 edition.workspace = true
-description = "In-process plugin lifecycle, versioned services and generation leases"
+description = "In-process plugin lifecycle, versioned service calls and transactional handover"
 
 [dependencies]
 serde.workspace = true

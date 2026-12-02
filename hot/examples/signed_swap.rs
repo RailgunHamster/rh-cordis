@@ -13,7 +13,10 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let v1 = unsafe { NativePlugin::load(Path::new(old)) }?;
     assert_eq!(rt.mount(Arc::new(v1))?, State::Active);
     let binding = rt.client().bind("echo", VersionReq::STAR);
-    let old_call = binding.get::<BytesService>()?;
+    assert_eq!(
+        binding.with::<BytesService, _>(|echo| echo.call(b"A"))?,
+        b"A"
+    );
     let trusted = VerifyingKey::from_bytes(&fs::read(public)?.as_slice().try_into()?)?;
     let p = prepare(
         &Directory(release.into()),
@@ -26,9 +29,11 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     )?;
     assert_eq!(p.transfer, Transfer::Delta);
     let mut updates = Updates::default();
-    unsafe { updates.stage_package(&mut rt, &p, Policy::Live) }?;
-    assert_eq!(binding.get::<BytesService>()?.call(b"B")?, b"v2:B");
-    assert_eq!(old_call.call(b"A")?, b"A");
-    println!("Verified signed delta → native v2; active v1 lease still completes.");
+    unsafe { updates.stage_package(&mut rt, "demo.echo", &p, Policy::Live) }?;
+    assert_eq!(
+        binding.with::<BytesService, _>(|echo| echo.call(b"B"))?,
+        b"v2:B"
+    );
+    println!("Verified signed delta and a cached binding calling the updated native plugin.");
     Ok(())
 }
